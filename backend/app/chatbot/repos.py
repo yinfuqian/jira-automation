@@ -295,10 +295,46 @@ def _cache_ref_exists(repo_dir, cache_ref) -> bool:
     return True
 
 
+def _resolve_remote_ref(repo_dir, fetch_url, branch, timeout):
+    """精确判断用户给的是远端分支还是 Tag，返回可拉取的完整 ref 与类型。"""
+    try:
+        output = _run_git(
+            [
+                "git",
+                "ls-remote",
+                "--heads",
+                "--tags",
+                "--refs",
+                fetch_url,
+                f"refs/heads/{branch}",
+                f"refs/tags/{branch}",
+            ],
+            timeout=timeout,
+            cwd=str(repo_dir),
+        )
+    except RepoError as exc:
+        raise RepoError(f"查询 {branch} 的分支或 Tag 失败：{exc}") from exc
+
+    refs = set()
+    for line in str(output or "").splitlines():
+        _commit, separator, ref = line.partition("\t")
+        if separator and ref.strip():
+            refs.add(ref.strip())
+
+    # 同名时保留原有分支语义；只有分支不存在时才按 Tag 拉取。
+    branch_ref = f"refs/heads/{branch}"
+    if branch_ref in refs:
+        return branch_ref, "分支"
+    tag_ref = f"refs/tags/{branch}"
+    if tag_ref in refs:
+        return tag_ref, "Tag"
+    raise RepoError(f"远端不存在分支或 Tag：{branch}")
+
+
 def prepare_cache_repo(module, branch, settings, lock_client=None):
     """确保缓存仓库可用于本次问答，返回 (目录, 缓存 ref)。
 
-    新鲜度窗口内复用已有缓存，窗口过期或缓存缺失时才拉取分支最新提交。
+    新鲜度窗口内复用已有缓存，窗口过期或缓存缺失时才拉取分支或 Tag。
     """
     repo_url = resolve_repo_url(module, settings)
     repo_dir = _cache_repo_dir(settings, module, branch)
@@ -320,11 +356,12 @@ def prepare_cache_repo(module, branch, settings, lock_client=None):
         # 新鲜度窗口内直接复用缓存 ref，跳过网络拉取；第一个人问答时仍会同步最新代码。
         if _cache_is_fresh(repo_dir, refresh_interval) and _cache_ref_exists(repo_dir, cache_ref):
             logger.info(
-                "模块 %s 的 %s 分支缓存未超过 %d 秒，跳过拉取", module, branch, refresh_interval
+                "模块 %s 的 %s 缓存未超过 %d 秒，跳过拉取", module, branch, refresh_interval
             )
             return repo_dir, cache_ref
 
         try:
+            source_ref, ref_kind = _resolve_remote_ref(repo_dir, fetch_url, branch, timeout)
             _run_git(
                 [
                     "git",
@@ -333,13 +370,15 @@ def prepare_cache_repo(module, branch, settings, lock_client=None):
                     "1",
                     "--force",
                     fetch_url,
-                    f"+refs/heads/{branch}:{cache_ref}",
+                    f"+{source_ref}:{cache_ref}",
                 ],
                 timeout=timeout,
                 cwd=str(repo_dir),
             )
         except RepoError as exc:
-            raise RepoError(f"拉取 {module} 的 {branch} 分支失败：{exc}") from exc
+            raise RepoError(f"拉取 {module} 的 {branch} 分支或 Tag 失败：{exc}") from exc
+
+        logger.info("模块 %s 已拉取%s %s", module, ref_kind, branch)
 
         _write_fetch_marker(repo_dir)
 

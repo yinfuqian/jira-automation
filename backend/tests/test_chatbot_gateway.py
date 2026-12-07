@@ -657,6 +657,72 @@ class ReposTest(unittest.TestCase):
             repos.remove_worktree(repo_dir, worktree, settings)
             repos.remove_worktree(repo_dir, worktree_v2, settings)
 
+    def test_prepare_cache_repo_checks_out_tag_when_branch_is_absent(self):
+        """用户给的是 Tag 而不是分支时，必须检出 Tag 而不是回退到默认分支。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+
+            def run_git(*args):
+                """在临时源仓库执行一条 git 命令。"""
+                completed = subprocess.run(
+                    ["git", *args],
+                    cwd=str(source),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                return completed.stdout
+
+            run_git("init", "--quiet", "-b", "main")
+            (source / "tagged.txt").write_text("tag content", encoding="utf-8")
+            run_git("add", ".")
+            run_git(
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "tagged",
+            )
+            run_git(
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "tag",
+                "-a",
+                "v5.8.0-zhongyizaixian-rc2",
+                "-m",
+                "release",
+            )
+
+            settings = build_settings()
+            settings = dataclasses.replace(
+                settings,
+                repos=dataclasses.replace(
+                    settings.repos,
+                    cache_dir=str(root / "cache"),
+                    module_repo_urls={"demo": source.as_uri()},
+                    clone_timeout_seconds=60,
+                    refresh_interval_seconds=0,
+                ),
+            )
+            repo_dir, cache_ref = repos.prepare_cache_repo(
+                "demo", "v5.8.0-zhongyizaixian-rc2", settings
+            )
+            worktree = repos.create_worktree(repo_dir, cache_ref, root / "worktree", settings)
+            self.assertEqual(
+                (worktree / "tagged.txt").read_text(encoding="utf-8"), "tag content"
+            )
+
+            repos.remove_worktree(repo_dir, worktree, settings)
+
 class SessionTest(unittest.TestCase):
     """校验 Redis 会话行为。"""
 

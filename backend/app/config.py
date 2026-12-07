@@ -269,6 +269,11 @@ class Config:
     OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.6-sol")
     OPENAI_API_STYLE = os.getenv("OPENAI_API_STYLE", "chat").lower()
     OPENAI_REASONING_EFFORT = os.getenv("OPENAI_REASONING_EFFORT", "high")
+    # 图片识别单独一套模型与接口风格：OCR 类请求不需要深度推理，
+    # 沿用文本模型会让单张截图耗时从秒级涨到分钟级。留空表示回落到 OPENAI_*。
+    IMAGE_MODEL = os.getenv("IMAGE_MODEL", "")
+    IMAGE_API_STYLE = os.getenv("IMAGE_API_STYLE", "").strip().lower()
+    IMAGE_REASONING_EFFORT = os.getenv("IMAGE_REASONING_EFFORT", "")
 
     # 技能执行（Codex Agent）配置：技能目录、工作目录、外部调用令牌与 Codex 运行参数。
     SKILLS_DIR = _env_or("SKILLS_DIR", DEFAULT_SKILLS_DIR)

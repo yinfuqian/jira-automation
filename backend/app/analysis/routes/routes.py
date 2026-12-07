@@ -1,6 +1,7 @@
 """routes 模块负责本文件相关的业务流程、数据转换与依赖协作。"""
 import base64
 import hashlib
+import io
 import json
 import os
 import re,subprocess
@@ -9,9 +10,10 @@ import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from flask import Blueprint, request, jsonify, current_app as app
 from openai import OpenAI
+from PIL import Image
 from celery.result import AsyncResult
 from extensions import celery
-from app.ai_options import build_ai_request_options
+from app.ai_options import build_ai_request_options, build_image_request_options
 from app.config import DEFAULT_REPO_CACHE_DIR
 from app.analysis.routes.tasks import analyze_log_task
 from app.analysis.routes.language_adapters import detect_log_languages, extract_source_locations
@@ -955,18 +957,58 @@ def parse_issue_conclusion(ai_text):
 
 def extract_json_object(text):
     """解析或提取并返回 extract_json_object 对应的业务数据，保持现有调用约定。"""
-    cleaned = re.sub(r"^\s*```(?:json)?\s*", "", text.strip(), flags=re.IGNORECASE)
+    cleaned = re.sub(r"^\s*```(?:json)?\s*", "", str(text or "").strip(), flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```\s*$", "", cleaned)
     candidates = [cleaned]
     match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
     if match:
         candidates.append(match.group(0))
+    # 视觉模型有时会在 JSON 前后夹带说明文字，甚至输出多个对象；按括号
+    # 配对逐个提取，避免贪婪匹配把多段内容拼成一个非法 JSON。
+    start = None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index, char in enumerate(cleaned):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            if depth == 0:
+                start = index
+            depth += 1
+        elif char == "}" and depth:
+            depth -= 1
+            if depth == 0 and start is not None:
+                candidates.append(cleaned[start : index + 1])
+                start = None
+
+    parsed = []
     for candidate in candidates:
         try:
-            return json.loads(candidate)
+            value = json.loads(candidate)
         except (TypeError, json.JSONDecodeError):
             continue
-    return None
+        if isinstance(value, dict):
+            parsed.append(value)
+    if not parsed:
+        return None
+    # 同时出现多个对象时，优先选择真正包含识别字段的那个。
+    parsed.sort(
+        key=lambda item: (
+            any(key in item for key in ("summary", "extracted_text", "ocr_text", "text")),
+            len(item),
+        ),
+        reverse=True,
+    )
+    return parsed[0]
 
 
 def find_knowledge_case(product_id, module_id, error_fingerprint):
@@ -1508,10 +1550,47 @@ def guess_image_mime_type(image_path):
 
 
 def build_image_data_url(image_path):
-    """构建并返回 build_image_data_url 对应的业务数据，保持现有调用约定。"""
+    """把图片编码成 data URL，超出长边上限时先等比缩小。
+
+    视觉模型按像素计费且耗时随分辨率上升，整屏终端截图直接送模型会让单次
+    识别从几秒涨到一两分钟。这里统一压到 IMAGE_MAX_SIDE（默认 1600）以内，
+    缩放失败时回退原图，保证不会因为预处理异常而阻断识别。
+    """
     with open(image_path, "rb") as file_obj:
-        encoded = base64.b64encode(file_obj.read()).decode("ascii")
+        raw = file_obj.read()
+    resized = _downscale_image_bytes(raw)
+    if resized is not None:
+        encoded = base64.b64encode(resized).decode("ascii")
+        return f"data:image/jpeg;base64,{encoded}"
+    encoded = base64.b64encode(raw).decode("ascii")
     return f"data:{guess_image_mime_type(image_path)};base64,{encoded}"
+
+
+def _image_max_side():
+    """图片长边上限（像素），用于控制视觉请求的耗时与费用。"""
+    try:
+        value = int(os.getenv("IMAGE_MAX_SIDE", "") or 1600)
+    except (TypeError, ValueError):
+        return 1600
+    return value if value >= 320 else 1600
+
+
+def _downscale_image_bytes(raw):
+    """按长边上限等比缩小并转成 JPEG；无需缩小时返回 None。"""
+    limit = _image_max_side()
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            width, height = image.size
+            if max(width, height) <= limit:
+                return None
+            image = image.convert("RGB")
+            image.thumbnail((limit, limit), Image.LANCZOS)
+            buffer = io.BytesIO()
+            image.save(buffer, format="JPEG", quality=85, optimize=True)
+            return buffer.getvalue()
+    except Exception:  # noqa: BLE001 - 预处理失败时退回原图，不影响识别
+        logging.warning("图片缩放失败，改用原图：path_bytes=%s", len(raw))
+        return None
 
 
 def ai_request_timeout(default=120.0):
@@ -1529,13 +1608,22 @@ def ai_request_timeout(default=120.0):
     return max(10.0, value)
 
 
-def call_ai_multimodal_model(system_prompt, user_prompt, image_data_url):
+def call_ai_multimodal_model(
+    system_prompt, user_prompt, image_data_url, model=None, api_style=None
+):
     """处理 call_ai_multimodal_model 对应的业务步骤，并向调用方返回所需结果。"""
     api_key = app.config.get("OPENAI_KEY")
     base_url = app.config.get("OPENAI_URL")
-    api_style = str(app.config.get("OPENAI_API_STYLE", "chat") or "chat").lower()
-    request_options = build_ai_request_options(app.config, api_style)
-    model = request_options["model"]
+    request_options, configured_style = build_image_request_options(
+        app.config, app.config.get("OPENAI_API_STYLE")
+    )
+    api_style = str(api_style or configured_style).strip().lower()
+    if model:
+        # 知识机器人会按 candidate 显式指定视觉模型，避免配置里的纯文本模型
+        # 收到 image_url 后返回空内容。
+        request_options["model"] = model
+    else:
+        model = request_options["model"]
     if not api_key or not base_url:
         missing = []
         if not api_key:
@@ -1551,7 +1639,8 @@ def call_ai_multimodal_model(system_prompt, user_prompt, image_data_url):
         api_key=api_key,
         base_url=base_url,
         timeout=ai_request_timeout(),
-        max_retries=1,
+        # 视觉请求重试一次就会让外层等待时间翻倍，最终演变成「图片识别超时」。
+        max_retries=0,
     )
     try:
         if api_style in ("response", "responses"):
@@ -1592,13 +1681,20 @@ def call_ai_multimodal_model(system_prompt, user_prompt, image_data_url):
 def normalize_image_analysis(image_tag, payload, image_description=""):
     """规范化并返回 normalize_image_analysis 对应的业务数据，保持现有调用约定。"""
     data = payload if isinstance(payload, dict) else {}
+
+    def as_text(value):
+        """模型常把多行文本写成数组，这里统一合并成可读字符串。"""
+        if isinstance(value, (list, tuple)):
+            return "\n".join(str(item).strip() for item in value if str(item or "").strip())
+        return str(value or "").strip()
+
     text_candidates = [
         data.get("extracted_text"),
         data.get("ocr_text"),
         data.get("text"),
     ]
-    extracted_text = next((str(item).strip() for item in text_candidates if str(item or "").strip()), "")
-    summary = str(data.get("summary") or data.get("screen_summary") or data.get("error_summary") or "").strip()
+    extracted_text = next((as_text(item) for item in text_candidates if as_text(item)), "")
+    summary = as_text(data.get("summary") or data.get("screen_summary") or data.get("error_summary"))
     keywords = data.get("keywords") if isinstance(data.get("keywords"), list) else []
     components = data.get("components") if isinstance(data.get("components"), list) else []
     business_context = data.get("business_context") if isinstance(data.get("business_context"), dict) else {}
@@ -1671,12 +1767,19 @@ def normalize_image_analysis(image_tag, payload, image_description=""):
     }
 
 
-def analyze_uploaded_image(image_path, image_tag, image_description=""):
+def analyze_uploaded_image(
+    image_path, image_tag, image_description="", model=None, api_style=None
+):
     """执行故障分析并返回 analyze_uploaded_image 对应的业务数据，保持现有调用约定。"""
     image_paths = image_path if isinstance(image_path, list) else [image_path]
     image_paths = [path for path in image_paths if path]
     image_data_url = [build_image_data_url(path) for path in image_paths]
-    image_type_label = "\u65e5\u5fd7\u622a\u56fe" if image_tag == "log_image" else "\u4e1a\u52a1\u622a\u56fe"
+    if image_tag in ("log_image", "text_image"):
+        image_type_label = "\u65e5\u5fd7\u622a\u56fe"
+    elif image_tag == "auto_image":
+        image_type_label = "\u65e5\u5fd7\u6216\u4e1a\u52a1\u622a\u56fe"
+    else:
+        image_type_label = "\u4e1a\u52a1\u622a\u56fe"
     multi_image_schema = ""
     if len(image_paths) > 1:
         image_labels = "、".join(f"第{index}张" for index in range(1, len(image_paths) + 1))
@@ -1687,7 +1790,7 @@ def analyze_uploaded_image(image_path, image_tag, image_description=""):
             "只有确认是同一错误的重复截图时才允许合并，并在 summary 中说明合并依据。\n"
         )
     business_schema = ""
-    if image_tag == "business_image":
+    if image_tag in ("business_image", "auto_image"):
         business_schema = (
             "业务截图必须额外识别业务场景，并返回字段：scene_summary、business_domain、page_name、"
             "user_action、error_message、visible_fields、candidate_apis、candidate_code_keywords、missing_context。\n"
@@ -1707,7 +1810,13 @@ def analyze_uploaded_image(image_path, image_tag, image_description=""):
         f"\u7528\u6237\u8865\u5145\u63cf\u8ff0\uff1a{image_description_text}"
     )
     logging.info("\u5f00\u59cb\u8bc6\u522b\u4e0a\u4f20\u56fe\u7247\uff1apath=%s, image_tag=%s", image_paths, image_tag)
-    result = call_ai_multimodal_model("\u4f60\u662f\u4e00\u4e2a\u56fe\u7247\u6545\u969c\u8bc6\u522b\u4e13\u5bb6\u3002", prompt, image_data_url)
+    result = call_ai_multimodal_model(
+        "\u4f60\u662f\u4e00\u4e2a\u56fe\u7247\u6545\u969c\u8bc6\u522b\u4e13\u5bb6\u3002",
+        prompt,
+        image_data_url,
+        model=model,
+        api_style=api_style,
+    )
     payload = extract_json_object(result)
     logging.info("\u56fe\u7247\u8bc6\u522b\u5b8c\u6210\uff1apayload_keys=%s", list(payload.keys()) if isinstance(payload, dict) else [])
     return normalize_image_analysis(image_tag, payload, image_description=image_description)

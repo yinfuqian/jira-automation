@@ -7,6 +7,8 @@
 
 DEFAULT_AI_MODEL = "gpt-5.6-sol"
 DEFAULT_REASONING_EFFORT = "high"
+# 图片识别单独一套参数：OCR 不需要深度推理，独立配置后才能与文本模型解耦。
+DEFAULT_IMAGE_API_STYLE = "chat"
 
 
 def build_ai_request_options(config, api_style):
@@ -25,3 +27,30 @@ def build_ai_request_options(config, api_style):
     else:
         options["reasoning_effort"] = effort
     return options
+
+
+def build_image_request_options(config, default_style=None):
+    """返回图片识别专用的 (请求参数, 接口风格)。
+
+    图片识别只做「认字 + 结构化提取」，用文本模型的推理强度跑视觉请求既慢又
+    没有收益。未配置 IMAGE_MODEL 时回落到 OPENAI_MODEL，保持既有部署行为。
+    """
+    style = str(
+        config.get("IMAGE_API_STYLE")
+        or default_style
+        or config.get("OPENAI_API_STYLE")
+        or DEFAULT_IMAGE_API_STYLE
+    ).strip().lower()
+    options = {
+        "model": config.get("IMAGE_MODEL")
+        or config.get("OPENAI_MODEL", DEFAULT_AI_MODEL)
+    }
+    effort = str(config.get("IMAGE_REASONING_EFFORT") or "").strip().lower()
+    if not effort:
+        # 未单独配置时不继承文本分析的推理强度，避免视觉请求被拖到分钟级。
+        return options, style
+    if style in ("response", "responses"):
+        options["reasoning"] = {"effort": effort}
+    else:
+        options["reasoning_effort"] = effort
+    return options, style

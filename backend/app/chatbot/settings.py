@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -219,6 +220,29 @@ class FaultAnalysisSettings:
 
 
 @dataclass(frozen=True)
+class PipelineSettings:
+    """流水线只读诊断的开关与采集范围。"""
+
+    enabled: bool = True
+    allowed_platform_types: tuple = ("kubernetes", "paas")
+    # K8S 中控机：只用于执行只读 kubectl get，读取 Pod READY/STATUS/RESTARTS。
+    k8s_control_host: str = "172.16.30.85"
+    k8s_kubeconfig_template: str = (
+        "/data/jenkins/workspace/k8s-envs/{namespace}/opt/.kube_config.yaml"
+    )
+    max_log_apps: int = 4
+    log_tail_lines: int = 200
+    max_task_logs: int = 6
+    # 修复动作必须由用户确认后执行；False 时只允许诊断。
+    write_enabled: bool = False
+    destructive_requires_confirmation: bool = True
+    production_requires_extra_confirmation: bool = True
+    # 修复后等待模块恢复并重新采集 Pod 状态的时长。
+    repair_verify_seconds: int = 180
+    repair_poll_seconds: int = 10
+
+
+@dataclass(frozen=True)
 class InteractionSettings:
     """多轮故障追问与普通问题优先查知识库的交互开关。"""
 
@@ -282,6 +306,8 @@ class KnowledgeSettings:
     min_score: float = 0.15
     # 架构图/拓扑图页面往往只有图片附件，开启后会对正文为空的图页做本地 OCR。
     diagram_ocr: bool = True
+    # 很多交付文档只在页面上挂 PDF/Office 附件，开启后抽取附件正文作为检索证据。
+    attachment_text: bool = True
     embedding_model: str = ""
     cache_ttl_seconds: int = 300
     # 文档清单（收集类问题）：枚举页面树后按类别列出真实文档，不经过模型。
@@ -304,11 +330,27 @@ class ChatbotSettings:
     repos: RepoSettings = field(default_factory=RepoSettings)
     answer: AnswerSettings = field(default_factory=AnswerSettings)
     fault_analysis: FaultAnalysisSettings = field(default_factory=FaultAnalysisSettings)
+    pipeline: PipelineSettings = field(default_factory=PipelineSettings)
     interaction: InteractionSettings = field(default_factory=InteractionSettings)
     confluence: ConfluenceSettings = field(default_factory=ConfluenceSettings)
     knowledge: KnowledgeSettings = field(default_factory=KnowledgeSettings)
     projects: tuple = ()
     session_ttl_seconds: int = 14400
+    # 按企业微信 userid 覆盖会话有效期（秒）；未配置的用户用默认值。
+    session_ttl_by_user: dict = field(default_factory=dict)
+
+    def session_ttl_for(self, userid):
+        """返回该用户的会话有效期；未单独配置时用默认值。"""
+        key = str(userid or "").strip()
+        if key and isinstance(self.session_ttl_by_user, dict):
+            value = self.session_ttl_by_user.get(key)
+            try:
+                seconds = int(value or 0)
+            except (TypeError, ValueError):
+                seconds = 0
+            if seconds >= 60:
+                return seconds
+        return max(60, int(self.session_ttl_seconds or 14400))
 
     def indexed_projects(self):
         """返回带序号的 (序号, 项目) 列表，供文本菜单与序号选择复用。"""
@@ -503,6 +545,10 @@ def _parse_knowledge(document):
         diagram_ocr=_as_bool(
             os.getenv("KNOWLEDGE_DIAGRAM_OCR"), _as_bool(section.get("diagram_ocr"), True)
         ),
+        attachment_text=_as_bool(
+            os.getenv("KNOWLEDGE_ATTACHMENT_TEXT"),
+            _as_bool(section.get("attachment_text"), True),
+        ),
         embedding_model=_as_text(section.get("embedding_model")),
         cache_ttl_seconds=_as_int(section.get("cache_ttl_seconds"), 300, minimum=0),
         catalog_enabled=_as_bool(
@@ -520,6 +566,36 @@ def _parse_knowledge(document):
     )
 
 
+def _parse_pipeline(document):
+    """解析流水线诊断参数。"""
+    section = _section(document, "pipeline")
+    platforms = _as_tuple(section.get("allowed_platform_types")) or (
+        "kubernetes",
+        "paas",
+    )
+    return PipelineSettings(
+        enabled=_as_bool(section.get("enabled"), True),
+        allowed_platform_types=platforms,
+        k8s_control_host=str(section.get("k8s_control_host") or "172.16.30.85").strip(),
+        k8s_kubeconfig_template=str(
+            section.get("k8s_kubeconfig_template")
+            or "/data/jenkins/workspace/k8s-envs/{namespace}/opt/.kube_config.yaml"
+        ).strip(),
+        max_log_apps=_as_int(section.get("max_log_apps"), 4),
+        log_tail_lines=_as_int(section.get("log_tail_lines"), 200),
+        max_task_logs=_as_int(section.get("max_task_logs"), 6),
+        write_enabled=_as_bool(section.get("write_enabled"), False),
+        destructive_requires_confirmation=_as_bool(
+            section.get("destructive_requires_confirmation"), True
+        ),
+        production_requires_extra_confirmation=_as_bool(
+            section.get("production_requires_extra_confirmation"), True
+        ),
+        repair_verify_seconds=_as_int(section.get("repair_verify_seconds"), 180),
+        repair_poll_seconds=_as_int(section.get("repair_poll_seconds"), 10),
+    )
+
+
 def _parse_interaction(document):
     """解析多轮故障追问参数。"""
     section = _section(document, "interaction")
@@ -528,6 +604,69 @@ def _parse_interaction(document):
         knowledge_first=_as_bool(section.get("knowledge_first"), False),
         fault_dialog_max_turns=_as_int(section.get("fault_dialog_max_turns"), 4),
     )
+
+
+def _parse_session_ttl_by_user(document):
+    """解析按用户覆盖的会话有效期；值支持 14400 或 "4h"/"30m" 这类写法。"""
+    section = document.get("session_ttl_by_user") if isinstance(document, dict) else None
+    if not isinstance(section, dict):
+        return {}
+    result = {}
+    for raw_key, raw_value in section.items():
+        key = str(raw_key or "").strip()
+        if not key:
+            continue
+        seconds = _duration_to_seconds(raw_value)
+        if seconds <= 0:
+            continue
+        result[key] = seconds
+    return result
+
+
+def _session_ttl_settings(document, profile=""):
+    """合并配置文件与环境变量的会话有效期设置。
+
+    知识机器人额外支持两个环境变量，方便不改镜像就调整：
+    - `KNOWLEDGE_SESSION_TTL_SECONDS`：默认有效期；
+    - `KNOWLEDGE_SESSION_TTL_BY_USER`：JSON 对象，如 `{"userid":"8h"}`。
+    """
+    seconds = _as_int(document.get("session_ttl_seconds"), 14400)
+    by_user = _parse_session_ttl_by_user(document)
+    if profile == KNOWLEDGE_PROFILE:
+        raw_seconds = os.getenv("KNOWLEDGE_SESSION_TTL_SECONDS", "").strip()
+        if raw_seconds:
+            override = _duration_to_seconds(raw_seconds)
+            if override >= 60:
+                seconds = override
+        raw_by_user = os.getenv("KNOWLEDGE_SESSION_TTL_BY_USER", "").strip()
+        if raw_by_user:
+            try:
+                payload = json.loads(raw_by_user)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                for key, value in payload.items():
+                    userid = str(key or "").strip()
+                    user_seconds = _duration_to_seconds(value)
+                    if userid and user_seconds >= 60:
+                        by_user[userid] = user_seconds
+    return seconds, by_user
+
+
+def _duration_to_seconds(value):
+    """把 14400、"4h"、"90m"、"1d" 统一成秒；非法值返回 0。"""
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    text = str(value or "").strip().lower()
+    if not text:
+        return 0
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([smhd]?)", text)
+    if not match:
+        return 0
+    number = float(match.group(1))
+    unit = match.group(2) or "s"
+    factor = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+    return max(0, int(number * factor))
 
 
 def _parse_fault_analysis(document):
@@ -563,6 +702,9 @@ def load_settings(config_path=None, profile=None) -> ChatbotSettings:
         queue = os.getenv("CHATBOT_KNOWLEDGE_QUEUE", "").strip() or queue
     else:
         queue = os.getenv("CHATBOT_QUEUE", "").strip() or queue
+    session_ttl_seconds, session_ttl_by_user = _session_ttl_settings(
+        document, profile=profile
+    )
 
     return ChatbotSettings(
         source=f"{CONFIG_SOURCE}（{path}）" if not profile else f"知识机器人配置（{path}）",
@@ -616,9 +758,11 @@ def load_settings(config_path=None, profile=None) -> ChatbotSettings:
             sandbox=_as_text(answer.get("sandbox"), "danger-full-access") or "danger-full-access",
         ),
         fault_analysis=_parse_fault_analysis(document),
+        pipeline=_parse_pipeline(document),
         interaction=_parse_interaction(document),
         confluence=_parse_confluence(document, profile),
         knowledge=_parse_knowledge(document),
         projects=_parse_projects(document),
-        session_ttl_seconds=_as_int(document.get("session_ttl_seconds"), 14400),
+        session_ttl_seconds=session_ttl_seconds,
+        session_ttl_by_user=session_ttl_by_user,
     )

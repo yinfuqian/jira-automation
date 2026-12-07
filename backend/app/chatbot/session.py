@@ -17,6 +17,8 @@ MSGID_KEY = "chatbot:msgid:{msgid}"
 STREAM_KEY = "chatbot:stream:{task_id}"
 # 网关存活标记：健康检查据此判断长连接进程是否还在。
 ALIVE_KEY = "chatbot:gateway:alive"
+# 最近互动标记：独立于会话键保存更久，用于判断“会话已过期”。
+ACTIVITY_TTL_SECONDS = 30 * 86400
 
 
 def _text(value):
@@ -31,13 +33,38 @@ class ChatSessionStore:
     知识机器人传入 `chatbot:knowledge` 后不会读写原机器人的任何键。
     """
 
-    def __init__(self, client, ttl_seconds=14400, dedupe_ttl_seconds=86400, namespace="chatbot"):
-        """注入 Redis 客户端、关键 TTL 与键命名空间。"""
+    def __init__(
+        self,
+        client,
+        ttl_seconds=14400,
+        dedupe_ttl_seconds=86400,
+        namespace="chatbot",
+        ttl_resolver=None,
+    ):
+        """注入 Redis 客户端、关键 TTL 与键命名空间。
+
+        `ttl_resolver(userid) -> int` 用于按用户覆盖会话有效期；返回 0 或
+        异常时回落到 `ttl_seconds`。
+        """
         self._client = client
         self._ttl = max(60, int(ttl_seconds or 14400))
         self._dedupe_ttl = max(60, int(dedupe_ttl_seconds or 86400))
+        self._ttl_resolver = ttl_resolver
         text = str(namespace or "chatbot").strip().strip(":") or "chatbot"
         self._namespace = text
+
+    def ttl_for(self, userid):
+        """返回该用户的会话有效期；未单独配置时用默认值。"""
+        if self._ttl_resolver is not None:
+            try:
+                value = int(self._ttl_resolver(_text(userid)) or 0)
+            except (TypeError, ValueError):
+                value = 0
+            except Exception:  # noqa: BLE001 - 解析失败必须回落到默认值
+                value = 0
+            if value >= 60:
+                return value
+        return self._ttl
 
     def _key(self, suffix):
         """拼接带命名空间的 Redis 键。"""
@@ -65,7 +92,7 @@ class ChatSessionStore:
         self._client.set(
             self._session_key(chatid, userid),
             json.dumps(payload, ensure_ascii=False),
-            ex=self._ttl,
+            ex=self.ttl_for(userid),
         )
 
     def get_project_key(self, chatid, userid):
@@ -192,3 +219,69 @@ class ChatSessionStore:
     def reset(self, chatid, userid):
         """删除整个会话，包含项目选择、待回答问题与故障追问状态。"""
         self._client.delete(self._session_key(chatid, userid))
+
+    def touch_session(self, chatid, userid):
+        """刷新已存在会话的过期时间；会话不存在时不重建。
+
+        用户每发一条消息都会续期，避免“正在连续追问却中途过期”。
+        """
+        key = self._session_key(chatid, userid)
+        exists = getattr(self._client, "exists", None)
+        expire = getattr(self._client, "expire", None)
+        if not callable(exists) or not callable(expire):
+            return False
+        try:
+            if not exists(key):
+                return False
+            expire(key, self.ttl_for(userid))
+            return True
+        except Exception:  # noqa: BLE001 - 续期失败不能影响正常问答
+            return False
+
+    def touch_activity(self, chatid, userid, has_context=None):
+        """记录最近一次互动；独立于会话键，会话过期后仍能判断上次时间。
+
+        标记里同时记录上一次是否带有分析上下文，避免对纯闲聊也提示“会话过期”。
+        """
+        key = self._key(
+            "activity:{}:{}".format(
+                _text(chatid) or _text(userid), _text(userid)
+            )
+        )
+        raw = self._client.get(key)
+        payload = {}
+        if raw:
+            try:
+                value = json.loads(raw)
+                payload = value if isinstance(value, dict) else {}
+            except (TypeError, ValueError):
+                payload = {}
+        payload["at"] = time.time()
+        if has_context is not None:
+            payload["has_context"] = bool(has_context)
+        self._client.set(
+            key,
+            json.dumps(payload, ensure_ascii=False),
+            ex=max(60, int(ACTIVITY_TTL_SECONDS)),
+        )
+
+    def last_activity(self, chatid, userid):
+        """返回最近互动时间与是否带有分析上下文。"""
+        key = self._key(
+            "activity:{}:{}".format(
+                _text(chatid) or _text(userid), _text(userid)
+            )
+        )
+        raw = self._client.get(key)
+        if not raw:
+            return 0.0, False
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            return 0.0, False
+        if not isinstance(payload, dict):
+            return 0.0, False
+        try:
+            return float(payload.get("at") or 0), bool(payload.get("has_context"))
+        except (TypeError, ValueError):
+            return 0.0, False
